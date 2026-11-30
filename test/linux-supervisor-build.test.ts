@@ -31,8 +31,12 @@ function fixture(run: (directory: string) => void) {
     for (const path of ['build-supervisors.mjs', 'supervisor-toolchain.mjs', 'supervisor-build'])
       cpSync(join(root, 'scripts', path), join(directory, 'scripts', path), { recursive: true });
     cpSync(join(root, 'assets'), join(directory, 'assets'), { recursive: true });
+    mkdirSync(join(directory, 'test/fixtures'), { recursive: true });
+    cpSync(join(root, 'test/fixtures/SecretStream.cs'), join(directory, 'test/fixtures/SecretStream.cs'));
     mkdirSync(join(directory, 'dist'));
     writeFileSync(join(directory, 'dist/linux-supervisor.dll'), 'stale');
+    mkdirSync(join(directory, 'test-evidence/supervisor-stream'), { recursive: true });
+    writeFileSync(join(directory, 'test-evidence/supervisor-stream/SecretStream.dll'), 'stale');
     run(directory);
   } finally { rmSync(directory, { recursive: true, force: true }); }
 }
@@ -60,6 +64,7 @@ for (const failure of ['missing SDK', 'wrong SDK', 'missing refs', 'wrong archiv
     expect(result.status).not.toBe(0);
     expect(result.stderr).toMatch(failure === 'wrong SDK' ? /requires SDK/ : failure === 'wrong archive' ? /package hash mismatch/ : failure === 'wrong extracted refs' ? /assemblies hash mismatch/ : /ENOENT/);
     expect(existsSync(join(directory, 'dist/linux-supervisor.dll'))).toBe(false);
+    expect(existsSync(join(directory, 'test-evidence/supervisor-stream/SecretStream.dll'))).toBe(false);
   }));
 
 it('builds deterministically from locked references without invoking PowerShell', () => fixture(directory => {
@@ -69,6 +74,8 @@ it('builds deterministically from locked references without invoking PowerShell'
   const result = build(directory, { PATH: '', MCP_SUPERVISOR_DOTNET: dotnet });
   expect(result.status, result.stderr + result.stdout).toBe(0);
   expect(readFileSync(join(directory, 'dist/linux-supervisor.dll'))).toEqual(readFileSync(join(root, 'dist/linux-supervisor.dll')));
+  expect(readFileSync(join(directory, 'test-evidence/supervisor-stream/SecretStream.dll'))).toEqual(readFileSync(join(root, 'test-evidence/supervisor-stream/SecretStream.dll')));
+  expect(existsSync(join(directory, 'dist/SecretStream.dll'))).toBe(false);
   expect(readFileSync(join(directory, 'dist/linux-supervisor.ps1'), 'utf8')).not.toMatch(/TypeDefinition|CompileOnly/);
 }));
 
