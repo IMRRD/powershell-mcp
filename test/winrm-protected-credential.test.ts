@@ -149,6 +149,11 @@ for (const engine of process.platform === 'win32' ? selectIntegrationEngines() :
       expect(result.log).toBeUndefined();
     } else {
       const batch = await executeBatchTarget({ transport: 'winrm', host: scope.host, command: "'synthetic ok'", username: scope.principal, credentialRef: 'robot', authentication: 'Kerberos' }, 15000);
+      console.log('PROTECTED_BATCH_PHASES', JSON.stringify({ status: batch.status,
+        timedOut: (batch.output as any)?.timedOut ?? null,
+        durationMs: (batch.output as any)?.durationMs ?? null,
+        winrmReason: (batch.output as any)?.winrmReason ?? null,
+        phases: Object.fromEntries(['script-entered', 'loader-entered', 'invoke-entered', 'producer-entered', 'producer-compiled', 'command-entered', 'command-returned', 'return-entered', 'invoke-returned', 'disposed'].map(phase => [phase, existsSync(join(f.directory, phase))])) }));
       expect(batch).toMatchObject({ status: 'completed', output: { invocationStatus: 'completed' } });
       expect((batch.output as any).stdout.trim()).toBe('synthetic ok');
     }

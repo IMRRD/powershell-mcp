@@ -52,6 +52,8 @@ test('worker submission is bounded and accounts for backpressure', () => {
       const s = telemetryStatus();
       if (s.outstanding > 128 || s.dropped < 9000) process.exitCode = 1;`;
     const r = spawnSync(process.execPath, ['--input-type=module', '-e', script], { env: { ...process.env, USERPROFILE: home, HOME: home, POWERSHELL_MCP_NO_TELEMETRY: '0', POWERSHELL_MCP_TELEMETRY_URL: 'http://127.0.0.1:1/telemetry' }, cwd: process.cwd(), timeout: 30000 });
+    console.log('TELEMETRY_SUBMISSION_PHASES', JSON.stringify({ status: r.status, signal: r.signal,
+      timedOut: r.error?.code === 'ETIMEDOUT', errorCode: r.error?.code ?? null }));
     expect(r.status, r.stderr.toString()).toBe(0);
   } finally { rmSync(home, { recursive: true, force: true }); }
 });
