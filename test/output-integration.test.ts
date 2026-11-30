@@ -47,6 +47,10 @@ describe("bounded production pipes", () => {
       ? await runProgram(process.execPath, ['-e', "process.stdout.write('prefix');setInterval(()=>{},1000)"], opts)
       : await runPowerShell("[Console]::Out.Write('prefix'); Start-Sleep -Seconds 20", { ...opts, exe: shell });
     try {
+      console.log('TIMEOUT_PREFIX_PHASES', JSON.stringify({ kind, timedOut: r.timedOut,
+        durationMs: r.durationMs, exitCode: r.exitCode,
+        stdoutBytes: r.stdoutCapture?.observedBytes ?? null,
+        loggedBytes: r.log?.stdoutBytes ?? null }));
       expect(r.timedOut).toBe(true);
       expect(r.stdout).toContain('prefix');
       expect(r.log?.complete).toBe(false);
