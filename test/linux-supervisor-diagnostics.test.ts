@@ -35,18 +35,28 @@ it('treats only ESRCH proc read races as disappeared processes and keeps other i
   expect(result.stdout.trim()).toBe('ESRCH vanished; other inspection failures remain unknown');
   expect(result.stdout).not.toContain('SECRET');
 });
+const STREAM_SETUP_CHILD_TIMEOUT_MS = 15_000;
+const STREAM_SETUP_HOOK_TIMEOUT_MS = 20_000;
 let streamSetup: { status: number | null; errorCode: string | null; signal: string | null; stderrEmpty: boolean };
 beforeAll(() => {
   const compiled = spawnSync('pwsh', ['-NoProfile', '-NonInteractive', '-Command', `
     Add-Type -TypeDefinition 'public class SecretStream : System.IO.MemoryStream { public override int Read(byte[] b,int o,int n) { throw new System.Exception("SECRET /private/path command credentials"); } }' -OutputAssembly $env:MCP_TEST_STREAM_ASSEMBLY
-  `], { env: { ...process.env, MCP_TEST_STREAM_ASSEMBLY: join(streamFixtureDirectory, 'SecretStream.dll') }, encoding: 'utf8', windowsHide: true, timeout: 15000 });
+  `], { env: { ...process.env, MCP_TEST_STREAM_ASSEMBLY: join(streamFixtureDirectory, 'SecretStream.dll') }, encoding: 'utf8', windowsHide: true, timeout: STREAM_SETUP_CHILD_TIMEOUT_MS });
   const code = (compiled.error as NodeJS.ErrnoException | undefined)?.code;
   streamSetup = { status: compiled.status, errorCode: code === 'ETIMEDOUT' ? code : code ? 'other' : null, signal: compiled.signal === 'SIGTERM' ? 'SIGTERM' : compiled.signal ? 'other' : null, stderrEmpty: compiled.stderr === '' };
-});
+}, STREAM_SETUP_HOOK_TIMEOUT_MS);
 it('precompiles the synthetic stream outside the 15-second drain child', () => {
   expect(streamSetup.status, JSON.stringify(streamSetup)).toBe(0);
   expect(streamSetup.stderrEmpty, 'synthetic stream compilation emitted stderr').toBe(true);
   expect(existsSync(join(streamFixtureDirectory, 'SecretStream.dll'))).toBe(true);
+});
+it('keeps fixture setup bounded beyond its child deadline without changing drain deadlines', () => {
+  expect(STREAM_SETUP_CHILD_TIMEOUT_MS).toBe(15_000);
+  expect(STREAM_SETUP_HOOK_TIMEOUT_MS).toBeGreaterThan(STREAM_SETUP_CHILD_TIMEOUT_MS);
+  expect(STREAM_SETUP_HOOK_TIMEOUT_MS - STREAM_SETUP_CHILD_TIMEOUT_MS).toBe(5_000);
+  const source = readFileSync(new URL('./linux-supervisor-diagnostics.test.ts', import.meta.url), 'utf8');
+  expect(source).toMatch(/beforeAll\([\s\S]*?STREAM_SETUP_CHILD_TIMEOUT_MS[\s\S]*?\}, STREAM_SETUP_HOOK_TIMEOUT_MS\)/);
+  expect(source).toMatch(/Mark 'joined'[\s\S]*?timeout: 15000/);
 });
 // Exercise the shipped assembly on Windows too. Only synthetic failures; no
 // Linux emulation or changes to supervisor admission/termination behavior.
