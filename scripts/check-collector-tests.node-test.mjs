@@ -7,6 +7,7 @@ test('mandatory collector gate includes installed packaged client and graceful e
   assert.ok(files.includes('collector/packaged-evidence.node-test.mjs'));
   assert.ok(files.includes('collector/packaged-process.node-test.mjs'));
   assert.ok(files.includes('collector/graceful-exit.node-test.mjs'));
+  assert.ok(files.includes('collector/delivery-readiness.node-test.mjs'));
   assert.ok(expectedTests > 21);
   const ci = readFileSync(new URL('../.github/workflows/ci.yml', import.meta.url), 'utf8');
   assert.match(ci, /name: Retain failing test evidence\s+if: failure\(\)/);
@@ -20,7 +21,7 @@ test('gate requires exact count and single occurrence of every TAP summary field
   assert.equal(validTap({ status: 1, stdout: summary() }), false);
   const descriptor = Object.getOwnPropertyDescriptor(process, 'platform');
   try {
-    for (const [platform, count] of [['win32', 60], ['linux', 61]]) {
+    for (const [platform, count] of [['win32', 64], ['linux', 65]]) {
       Object.defineProperty(process, 'platform', { ...descriptor, value: platform });
       const gate = await import(`./check-collector-tests.mjs?admission=${platform}`);
       assert.equal(gate.expectedTests, count);

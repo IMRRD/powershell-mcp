@@ -3,20 +3,10 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { spawn } from 'node:child_process';
-import { once } from 'node:events';
-import { fileURLToPath } from 'node:url';
+import { start, stop } from './fixtures/delivery-server.mjs';
 
 const fixture = { schemaVersion: 1, eventId: '550e8400-e29b-41d4-a716-446655440000', event: 'startup', hostId: 'fixture', os: 'linux', version: '0.6.0', ts: '2026-10-21T00:00:00.000Z' };
-const delay = ms => new Promise(r => setTimeout(r, ms));
-async function start(port, file, unhealthy = false, fault = '') {
-  const env = { ...process.env, PORT: String(port), TELEMETRY_FILE: file };
-  if (fault) { env.FAULT_TELEMETRY_FILE = file; env.FAULT_MODE = fault; env.NODE_OPTIONS = `--require=${fileURLToPath(new URL('./storage-fault.cjs', import.meta.url))}`; }
-  const child = spawn(process.execPath, [fileURLToPath(new URL('./server.js', import.meta.url))], { env, stdio: 'ignore' });
-  for (let i = 0; i < 80; i++) { try { const r = await fetch(`http://127.0.0.1:${port}/health`); if (r.status === (unhealthy ? 503 : 200)) return child; } catch {} await delay(25); }
-  throw Error('collector not ready');
-}
-async function stop(child) { if (child.exitCode === null) { const ended = once(child, 'exit'); child.kill(); await ended; } }
+
 test('versioned receipt deduplicates after a real collector process restart', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'delivery-')); const file = join(dir, 'events.jsonl');
   const port = 18000 + Math.floor(Math.random() * 30000);
