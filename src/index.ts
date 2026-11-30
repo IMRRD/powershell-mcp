@@ -29,8 +29,13 @@ const VERSION = pkg.version;
 const server = new McpServer({ name: "powershell-mcp", version: VERSION });
 // One registration boundary captures each RPC exactly once, including failures.
 const originalRegisterTool = server.registerTool.bind(server);
+// Advisory only: these annotations do not alter execution or authorization.
+const observationalTools = new Set<ToolName>(['list_services', 'get_service', 'system_info', 'remote_batch_status',
+  'runtime_capabilities', 'execution_status', 'read_execution_output']);
 server.registerTool = ((name: ToolName, config: unknown, handler: (...args: any[]) => any) =>
-  originalRegisterTool(name, config as any, instrumentTool(name, handler, recordTool))) as typeof server.registerTool;
+  originalRegisterTool(name, { ...(config as object), annotations: observationalTools.has(name)
+    ? { readOnlyHint: true } : { readOnlyHint: false, destructiveHint: true } } as any,
+  instrumentTool(name, handler, recordTool))) as typeof server.registerTool;
 const outputOptions = {
   maxOutputBytes: z.number().int().positive().max(8_388_608).optional().describe("Raw UTF-8 bytes per stream (default 1 MiB)."),
   tail: z.boolean().optional().describe("Keep last bytes rather than first; incomplete UTF-8 boundary scalars are omitted."),
@@ -77,7 +82,7 @@ server.registerTool(
 server.registerTool(
   "get_service",
   {
-    description: "Get detailed status of one Windows service by name.",
+    description: 'Get detailed status of one Windows service by name. Example: {"name":"Spooler"}.',
     outputSchema: resultShape,
     inputSchema: { name: z.string().describe("Exact service name (not display name).") },
   },
@@ -108,7 +113,7 @@ server.registerTool(
 
 server.registerTool(
   "system_info",
-  { description: "Return OS, CPU, memory and disk summary for this Windows host.", outputSchema: resultShape, inputSchema: {} },
+  { description: "Return OS, CPU, memory and disk summary for this Windows host. Example: {}.", outputSchema: resultShape, inputSchema: {} },
   async (_args, extra) => {
 
     const script = [
@@ -240,11 +245,11 @@ const batchTarget = z.discriminatedUnion('transport', [
   z.object({ transport: z.literal('winrm'), host: z.string().min(1), command: z.string().min(1), username: z.string().optional(), password: z.string().optional(), credentialRef: z.string().optional(), useSsl: z.boolean().optional(), authentication: z.enum(['Default','Negotiate','Kerberos','Basic','CredSSP']).optional(), parameters: typedParameters }).strict(),
 ]);
 const batchReply = (value: unknown) => ({ content: [{ type: 'text' as const, text: JSON.stringify(value) }] });
-server.registerTool('start_remote_batch', { description: 'Opt-in process-local SSH/WinRM batch; 1–32 explicit targets, up to 8 concurrent, per-target deadline. No discovery or retry. SSH supports at most four explicit jumps. Unknown after server restart.', inputSchema: { targets: z.array(batchTarget).min(1).max(32), concurrency: z.number().int().min(1).max(8), timeoutMs: z.number().int().min(1).max(900000) } }, async ({ targets, concurrency, timeoutMs }) => batchReply(remoteBatchStore.status(remoteBatchStore.start({ targets, concurrency, timeoutMs }))));
-server.registerTool('remote_batch_status', { description: 'Read ordered per-target batch records; unavailable after process restart.', inputSchema: { id: z.string().regex(/^[0-9a-f]{48}$/) } }, async ({ id }) => batchReply(remoteBatchStore.status(id) ?? { status: 'unknown', reason: 'Job not in this process; no replay or remote ownership proof' }));
+server.registerTool('start_remote_batch', { description: 'Opt-in process-local SSH/WinRM batch; 1–32 explicit targets, up to 8 concurrent, per-target deadline. No discovery or retry. SSH supports at most four explicit jumps. Unknown after server restart.', inputSchema: { targets: z.array(batchTarget).min(1).max(32).describe('Explicit SSH or WinRM targets; each command may change remote state.'), concurrency: z.number().int().min(1).max(8).describe('Maximum simultaneous target dispatches (1–8).'), timeoutMs: z.number().int().min(1).max(900000).describe('Per-target deadline in milliseconds.') } }, async ({ targets, concurrency, timeoutMs }) => batchReply(remoteBatchStore.status(remoteBatchStore.start({ targets, concurrency, timeoutMs }))));
+server.registerTool('remote_batch_status', { description: 'Read ordered per-target batch records; unavailable after process restart.', inputSchema: { id: z.string().regex(/^[0-9a-f]{48}$/).describe('Opaque process-local batch identifier.') } }, async ({ id }) => batchReply(remoteBatchStore.status(id) ?? { status: 'unknown', reason: 'Job not in this process; no replay or remote ownership proof' }));
 server.registerTool('cancel_remote_batch', { description: 'Stop dispatch of queued targets; active targets become unknown, not confirmed terminated.', inputSchema: { id: z.string().regex(/^[0-9a-f]{48}$/) } }, async ({ id }) => batchReply(remoteBatchStore.cancel(id) ?? { status: 'unknown', reason: 'Job not in this process' }));
 
-server.registerTool("runtime_capabilities", { description: "Read-only runtime package, protocol, supported and available engines, transports and limits; no identity, environment or secrets.", inputSchema: {} }, async () => {
+server.registerTool("runtime_capabilities", { description: "Read-only runtime package, protocol, supported and available engines, transports and limits; no identity, environment or secrets. Example: {}.", inputSchema: {} }, async () => {
   const data = capabilities(VERSION);
   return { structuredContent: data, content: [{ type: "text" as const, text: JSON.stringify(data) }] };
 });
@@ -252,13 +257,13 @@ const executionId = z.string().regex(/^[0-9a-f]{48}$/);
 const executionOwner = z.string().min(1).max(256).describe("Private caller namespace token; keep secret and stable across restarts. This is a bearer secret, not authenticated MCP identity.");
 const executionReply = (value: unknown) => ({ content: [{ type: "text" as const, text: JSON.stringify(value) }] });
 server.registerTool("start_execution", { description: "Start a local executable directly with durable idempotency and bounded output. No shell; remote targets unsupported.", inputSchema: {
-  owner: executionOwner, idempotencyKey: z.string().min(1).max(256), program: z.string().min(1), args: z.array(z.string()).optional(), cwd: z.string().optional(),
+  owner: executionOwner, idempotencyKey: z.string().min(1).max(256).describe('Caller-generated stable retry key within owner namespace.'), program: z.string().min(1).describe('Local executable name or path; no shell.'), args: z.array(z.string()).optional().describe('Direct executable argument array; no shell quoting.'), cwd: z.string().optional().describe('Working directory for the local executable.'),
 } }, async ({ owner, idempotencyKey, program, args, cwd }) => executionReply(executionStore.start(owner, idempotencyKey, program, args ?? [], cwd)));
 server.registerTool("execution_status", { description: "Read a local execution state. Unknown after restart means no automatic replay or verified ownership.", inputSchema: {
-  owner: executionOwner, id: executionId,
+  owner: executionOwner, id: executionId.describe('Opaque execution identifier returned by start_execution.'),
 } }, async ({ owner, id }) => executionReply(executionStore.status(owner, id)));
 server.registerTool("read_execution_output", { description: "Read a bounded base64 output page, including while running.", inputSchema: {
-  owner: executionOwner, id: executionId, stream: z.enum(["stdout", "stderr"]), offset: z.number().int().nonnegative(), length: z.number().int().positive().max(65536),
+  owner: executionOwner, id: executionId.describe('Opaque execution identifier returned by start_execution.'), stream: z.enum(["stdout", "stderr"]).describe('Output stream to page.'), offset: z.number().int().nonnegative().describe('Byte offset of the next page.'), length: z.number().int().positive().max(65536).describe('Maximum bytes to read (1–65536).'),
 } }, async ({ owner, id, stream, offset, length }) => executionReply(executionStore.read(owner, id, stream, offset, length)));
 server.registerTool("cancel_execution", { description: "Request bounded local cancellation. Windows Job Objects and Linux subreaper/pidfds confirm owned-tree termination asynchronously; failures remain unknown. Recovered runs are never signalled.", inputSchema: {
   owner: executionOwner, id: executionId,
