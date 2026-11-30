@@ -2,7 +2,9 @@ import { selectIntegrationEngines } from "./integration-engine.js";
 import { describe, it, expect } from "vitest";
 import { runPowerShell } from "../src/powershell.js";
 import { fromProcess } from "../src/result.js";
-import { EOL } from "node:os";
+import { EOL, tmpdir } from "node:os";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { join } from "node:path";
 
 const nativeExe = `'${process.execPath.replace(/'/g, "''")}'`;
 const engines = selectIntegrationEngines().map(engine => engine.exe);
@@ -88,19 +90,29 @@ for (const exe of engines) describe(`error policy (${exe})`, () => {
     });
   });
   it("keeps a genuine job throw matching the native continuation ErrorId as a script failure", async () => {
-    const result = await run("Start-Job { throw 'NativeCommandErrorMessage' } | Receive-Job -Wait -AutoRemoveJob -ErrorAction Continue; 'AFTER'");
-    expect(result.protocolError).not.toBe(true);
-    expect(result.exitCode).toBe(0);
-    expect(result.treeTerminated).toBe(true);
-    expect(result.stdout).toBe(`NativeCommandErrorMessage${EOL}AFTER${EOL}`);
-    expect(result.scriptError).toBe(true);
-    expect(result.errorRecords).toEqual([{
-      category: "OperationStopped",
-      fullyQualifiedErrorId: "NativeCommandErrorMessage",
-      exceptionType: "System.Management.Automation.RemoteException",
-      message: "NativeCommandErrorMessage",
-    }]);
-    expect(fromProcess(result, "powershell", "local").terminationStatus).toBe("script_error");
+    const phaseDirectory = mkdtempSync(join(tmpdir(), 'job-throw-phases-'));
+    try {
+      const script = "[IO.File]::WriteAllText([IO.Path]::Combine($env:MCP_TEST_JOB_PHASES,'script-entered'),'1'); Start-Job { throw 'NativeCommandErrorMessage' } | Receive-Job -Wait -AutoRemoveJob -ErrorAction Continue; [IO.File]::WriteAllText([IO.Path]::Combine($env:MCP_TEST_JOB_PHASES,'receive-returned'),'1'); 'AFTER'";
+      const pending = runPowerShell(script, { exe, errorPolicy: 'strict', env: { MCP_TEST_JOB_PHASES: phaseDirectory } });
+      // Fixed stage labels only: no command, output, exception or private path in CI.
+      const watchdog = setTimeout(() => console.log('JOB_THROW_PHASES', JSON.stringify({ scriptEntered: existsSync(join(phaseDirectory, 'script-entered')), receiveReturned: existsSync(join(phaseDirectory, 'receive-returned')), resultSettled: false })), 15_000);
+      let result;
+      try { result = await pending; } finally { clearTimeout(watchdog); }
+      expect(existsSync(join(phaseDirectory, 'script-entered'))).toBe(true);
+      expect(existsSync(join(phaseDirectory, 'receive-returned'))).toBe(true);
+      expect(result.protocolError).not.toBe(true);
+      expect(result.exitCode).toBe(0);
+      expect(result.treeTerminated).toBe(true);
+      expect(result.stdout).toBe(`NativeCommandErrorMessage${EOL}AFTER${EOL}`);
+      expect(result.scriptError).toBe(true);
+      expect(result.errorRecords).toEqual([{
+        category: "OperationStopped",
+        fullyQualifiedErrorId: "NativeCommandErrorMessage",
+        exceptionType: "System.Management.Automation.RemoteException",
+        message: "NativeCommandErrorMessage",
+      }]);
+      expect(fromProcess(result, "powershell", "local").terminationStatus).toBe("script_error");
+    } finally { rmSync(phaseDirectory, { recursive: true, force: true }); }
   }, 20_000);
   it("still stops on an explicit native exit check after multiline stderr", async () => {
     const result = await run(`& ${nativeExe} -e 'process.stderr.write([111,222,333].join(String.fromCharCode(10)));process.exitCode=7'; if ($LASTEXITCODE -ne 0) { throw 'NATIVE_EXIT_CHECK' }; Write-Output AFTER_ERROR`);
