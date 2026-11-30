@@ -31,7 +31,7 @@ const server = new McpServer({ name: "powershell-mcp", version: VERSION });
 const originalRegisterTool = server.registerTool.bind(server);
 // Advisory only: these annotations do not alter execution or authorization.
 const observationalTools = new Set<ToolName>(['list_services', 'get_service', 'system_info', 'remote_batch_status',
-  'runtime_capabilities', 'execution_status', 'read_execution_output', 'read_output_log']);
+  'runtime_capabilities', 'execution_status', 'read_execution_output']);
 server.registerTool = ((name: ToolName, config: unknown, handler: (...args: any[]) => any) =>
   originalRegisterTool(name, { ...(config as object), annotations: observationalTools.has(name)
     ? { readOnlyHint: true } : { readOnlyHint: false, destructiveHint: true } } as any,
