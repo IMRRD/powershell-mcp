@@ -1,10 +1,10 @@
 # Changelog
 
-## 0.9.1 - release candidate (not published)
+## 0.9.1 — published to npm and GitHub (November 30, 2026)
 
-- New package identity for publication without moving the immutable 0.9.0 tag. Since 0.9.0, changes are diagnostic tests only; production behavior is unchanged.
-- The historical publisher timeout cause is unproven. These diagnostics do not establish a timeout repair, publishing success, or live acceptance.
-- Keep compatible ingestion and the approved 0.8.0 production client rollback; publication and deployment remain separate reviewed gates.
+- Version-only publication identity after the immutable 0.9.0 tag. Since 0.9.0, source changes are diagnostic tests only, not a demonstrated timeout repair. The scoped npm package and MCP Registry entry are published; neither proves installation or live acceptance.
+- The historical publisher timeout cause is unproven. Diagnostics do not establish a timeout repair or measured reliability improvement.
+- Keep compatible ingestion and the approved 0.8.0 production client rollback; publication and deployment are separate reviewed gates. Restricted local diagnostics remain inactive without separate approval. The GitHub Release is published separately from installation or activation.
 
 ## 0.9.0 — release candidate (not published)
 

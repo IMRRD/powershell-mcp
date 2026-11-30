@@ -6,6 +6,23 @@ import { describe, expect, it } from "vitest";
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
 describe("v0.9.1 release contract", () => {
+  it("documents scoped publication without implying activation or a repaired timeout", () => {
+    const changelog = readFileSync(resolve(root, "CHANGELOG.md"), "utf8");
+    const readme = readFileSync(resolve(root, "README.md"), "utf8");
+    const releaseEntry = changelog.split("## 0.9.0")[0];
+    const compatibility = readme.split("### Release compatibility and operator gates")[1]?.split("## SSH/SFTP host trust")[0];
+    expect(releaseEntry).toContain("0.9.1 — published to npm and GitHub");
+    expect(releaseEntry).toContain("historical publisher timeout cause is unproven");
+    expect(releaseEntry).not.toContain("not published");
+    expect(releaseEntry).not.toContain("GitHub Release pending");
+    expect(compatibility).toContain("published scoped npm version");
+    expect(compatibility).toContain("GitHub Release was published");
+    expect(compatibility).not.toContain("GitHub Release remains pending");
+    expect(compatibility).toContain("not proof of installation or live acceptance");
+    expect(compatibility).toContain("Restricted internal diagnostics remains inactive");
+    expect(compatibility).toContain("0.8.0 client");
+  });
+
   it("pins a trusted-publishing-compatible Node and npm toolchain", () => {
     const workflow = readFileSync(resolve(root, ".github/workflows/publish.yml"), "utf8");
 
