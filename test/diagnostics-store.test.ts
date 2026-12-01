@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { randomUUID } from 'node:crypto';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
@@ -7,6 +7,35 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { RestrictedDiagnosticsStore } from '../src/diagnostics-store.js';
 import { diagnosticPair, DIAGNOSTICS_POLICY, validDiagnosticPair } from '../src/diagnostics-schema.js';
+
+const diagnostic = vi.hoisted(() => ({ active: null as null | {
+  closeCode: number | null; signal: string | null; errorCode: string | null;
+  outputBytes: number; timerRegistered: boolean; timerFired: boolean;
+} }));
+vi.mock('node:child_process', async importOriginal => {
+  const actual = await importOriginal<typeof import('node:child_process')>();
+  return { ...actual, spawn: (...args: Parameters<typeof actual.spawn>) => {
+    const child = actual.spawn(...args);
+    const record = diagnostic.active;
+    if (record) {
+      const emit = child.emit;
+      child.emit = function (event: string | symbol, ...values: any[]) {
+        if (event === 'close') {
+          record.closeCode = values[0] ?? null;
+          record.signal = values[1] === null || values[1] === undefined ? null
+            : values[1] === 'SIGTERM' || values[1] === 'SIGKILL' ? values[1] : 'other';
+          record.outputBytes = child.stdout?.bytesRead ?? 0;
+        }
+        if (event === 'error') {
+          const code = values[0]?.code;
+          record.errorCode = code === 'ENOENT' || code === 'EACCES' || code === 'EPERM' || code === 'ETIMEDOUT' ? code : 'other';
+        }
+        return emit.call(this, event, ...values);
+      } as typeof child.emit;
+    }
+    return child;
+  } };
+});
 
 const ps = join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
 const q = (value: string) => "'" + value.replaceAll("'", "''") + "'";
@@ -201,7 +230,32 @@ describe.skipIf(process.platform !== 'win32')('actual restricted diagnostics sto
     await consent();
     const alias = join(parent, 'alias');
     symlinkSync(directory, alias, 'junction');
-    expect(await new RestrictedDiagnosticsStore(alias, 'isolated-test').read()).toEqual({ status: 'denied' });
+    const record = { closeCode: null as number | null, signal: null as string | null,
+      errorCode: null as string | null, outputBytes: 0, timerRegistered: false, timerFired: false };
+    const startedAt = performance.now();
+    const originalTimer = globalThis.setTimeout;
+    const timerSpy = vi.spyOn(globalThis, 'setTimeout').mockImplementation(((callback: (...args: any[]) => void, delay?: number, ...args: any[]) => {
+      // Observe only the adapter's fixed 5-second timer. Forward the original
+      // callback and arguments without changing scheduling or cancellation.
+      if (diagnostic.active === record && delay === 5000 && new Error().stack?.includes('src/diagnostics-store.')) {
+        record.timerRegistered = true;
+        return originalTimer((...values: any[]) => { record.timerFired = true; callback(...values); }, delay, ...args);
+      }
+      return originalTimer(callback, delay, ...args);
+    }) as typeof setTimeout);
+    let aliasReply;
+    try {
+      diagnostic.active = record;
+      aliasReply = await new RestrictedDiagnosticsStore(alias, 'isolated-test').read();
+    } finally {
+      diagnostic.active = null;
+      timerSpy.mockRestore();
+    }
+    // No child arguments, raw streams, paths, ACLs, or exception text.
+    console.log('DIAGNOSTICS_JUNCTION_PHASES', JSON.stringify({ status: aliasReply?.status,
+      elapsedMs: Math.round(performance.now() - startedAt), ...record }));
+    expect(record.timerRegistered).toBe(true);
+    expect(aliasReply).toEqual({ status: 'denied' });
     execFileSync(join(process.env.SystemRoot!, 'System32/icacls.exe'), [directory, '/inheritance:e'], { windowsHide: true });
     const before = native(`(Get-Acl -LiteralPath ${q(directory)}).Sddl`);
     expect(await store.append(pair())).toEqual({ status: 'denied' });
