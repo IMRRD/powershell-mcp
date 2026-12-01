@@ -1,0 +1,78 @@
+name: Issue 95 matched Windows diagnostic
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/issue95-pr-diagnostic.yml'
+      - 'test/**'
+      - 'src/**'
+      - 'scripts/**'
+      - 'package*.json'
+      - 'vitest.config.ts'
+
+jobs:
+  matched-windows-pwsh:
+    if: github.head_ref == 'fix/issue95-root-cause'
+    runs-on: windows-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    env:
+      MCP_REQUIRED_ENGINE: pwsh
+      POWERSHELL_MCP_NO_TELEMETRY: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20.20.2
+          cache: npm
+      - name: Install verified official PowerShell 7.6.10 zip
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $url = 'https://github.com/PowerShell/PowerShell/releases/download/v7.6.10/PowerShell-7.6.10-win-x64.zip'
+          $archive = Join-Path $env:RUNNER_TEMP 'issue95-pwsh.zip'
+          $destination = Join-Path $env:RUNNER_TEMP 'issue95-pwsh'
+          Invoke-WebRequest -Uri $url -OutFile $archive
+          $actual = (Get-FileHash -Algorithm SHA256 $archive).Hash.ToLowerInvariant()
+          if ($actual -ne '7d871531806eb1646264e4bbabd9f0c30c23355591bc756bb9909448c29ae166') { throw 'Official PowerShell archive digest mismatch' }
+          Expand-Archive -LiteralPath $archive -DestinationPath $destination
+          $exe = Join-Path $destination 'pwsh.exe'
+          $version = (& $exe -NoProfile -NonInteractive -Command '$PSVersionTable.PSVersion.ToString()').Trim()
+          if ($version -ne '7.6.10') { throw "PowerShell version mismatch: $version" }
+          Add-Content -Path $env:GITHUB_PATH -Value $destination
+          Write-Host "ISSUE95_PWSH officialArchiveSha256=$actual version=$version"
+      - name: Verify child PATH, Node and capacity
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $node = (& node --version).Trim()
+          $pwsh = (& pwsh -NoProfile -NonInteractive -Command '$PSVersionTable.PSVersion.ToString()').Trim()
+          $resolved = (Get-Command pwsh).Source
+          if ($node -ne 'v20.20.2' -or $pwsh -ne '7.6.10' -or $resolved -notlike "$env:RUNNER_TEMP\issue95-pwsh\*") { throw "Unmatched test runtime Node=$node PowerShell=$pwsh" }
+          if ((Get-Command node).Source -notlike "$env:RUNNER_TOOL_CACHE*") { throw 'Node not from setup-node toolcache' }
+          Write-Host "ISSUE95_RUNTIME node=$node pwsh=$pwsh officialArchive=true"
+          node -e "const o=require('node:os'); console.log(JSON.stringify({availableParallelism:o.availableParallelism(),logicalProcessors:o.cpus().length,workerLimit:4}))"
+      - run: npm ci
+      - uses: actions/setup-dotnet@v4
+        with:
+          global-json-file: scripts/supervisor-build/global.json
+      - run: npm run supervisor:restore
+      - run: npm run typecheck
+      - run: npm run build
+      - name: Full default-pool baseline (unchanged assertions and deadlines)
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm test -- --reporter=default --reporter=json --outputFile=vitest-report.json || {
+            node -e "const r=require('./vitest-report.json'); for(const s of r.testResults||[]) for(const t of s.assertionResults||[]) if(t.status==='failed') console.error(t.fullName, ...(t.failureMessages||[]));"
+            exit 1
+          }
+          node scripts/check-test-report.mjs vitest-report.json
+      - name: Retain exact-attempt report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: issue95-baseline-${{ github.run_id }}-${{ github.run_attempt }}
+          path: vitest-report.json
+          if-no-files-found: warn
+          retention-days: 7
