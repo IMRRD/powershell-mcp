@@ -113,22 +113,46 @@ class ChartReview(unittest.TestCase):
         self.assertNotIn('no errors or timeouts appear',plain+markup)
 
     def test_png_geometry_labels_and_percentages(self):
-        import io
-        from PIL import Image
+        import struct
+        import zlib
+
+        def pixels(png):
+            self.assertEqual(png[:8], bytes((137,80,78,71,13,10,26,10)))
+            offset=8; payload=bytearray(); width=height=None
+            while offset<len(png):
+                size=struct.unpack_from('!I',png,offset)[0]
+                tag=png[offset+4:offset+8]
+                chunk=png[offset+8:offset+8+size]
+                crc=struct.unpack_from('!I',png,offset+8+size)[0]
+                self.assertEqual(crc,zlib.crc32(tag+chunk)&0xffffffff)
+                if tag==b'IHDR':
+                    width,height,depth,color,comp,filter_method,interlace=struct.unpack('!IIBBBBB',chunk)
+                    self.assertEqual((depth,color,comp,filter_method,interlace),(8,2,0,0,0))
+                if tag==b'IDAT': payload.extend(chunk)
+                offset+=size+12
+            self.assertEqual(offset,len(png))
+            raw=zlib.decompress(payload)
+            self.assertEqual(len(raw),height*(1+width*3))
+            def at(x,y):
+                base=y*(1+width*3)
+                self.assertEqual(raw[base],0)
+                return tuple(raw[base+1+x*3:base+4+x*3])
+            return width,at
+
         rows=[('alpha',{'calls':60}),('beta',{'calls':30})]
-        image=Image.open(io.BytesIO(w.review_png(rows))).convert('RGB')
-        self.assertEqual(image.size[0],680)
-        self.assertEqual(image.getpixel((16,52)),(39,91,159))
-        self.assertEqual(image.getpixel((16+324,52)),(39,91,159))
-        self.assertEqual(image.getpixel((16+325,98)),(229,234,240))
-        self.assertTrue(any(pixel != (255,255,255) for pixel in image.crop((16,28,80,48)).get_flattened_data()))
+        width,at=pixels(w.review_png(rows))
+        self.assertEqual(width,680)
+        self.assertEqual(at(16,52),(39,91,159))
+        self.assertEqual(at(16+324,52),(39,91,159))
+        self.assertEqual(at(16+325,98),(229,234,240))
+        self.assertTrue(any(at(x,y)!=(255,255,255) for x in range(16,80) for y in range(28,48)))
         outcome=w.review_png([('alpha',{'success':3,'error':1,'unknown':1}),
                               ('beta',{'success':2,'error':2,'unknown':1})],True)
-        image=Image.open(io.BytesIO(outcome)).convert('RGB')
+        _,at=pixels(outcome)
         for y in (94,140):
-            self.assertEqual(image.getpixel((16+100,y)),(32,120,78))
-            self.assertEqual(image.getpixel((16+580,y)),(90,99,112))
-        self.assertTrue(any(pixel != (255,255,255) for pixel in image.crop((16,18,80,38)).get_flattened_data()))
+            self.assertEqual(at(16+100,y),(32,120,78))
+            self.assertEqual(at(16+580,y),(90,99,112))
+        self.assertTrue(any(at(x,y)!=(255,255,255) for x in range(16,80) for y in range(18,38)))
 
     def test_missing_outcomes_not_zero_and_small_complements(self):
         f = fixture(); f['axes'] = [('unknown_origin','ssh_exec','durations','lt100',13)]
