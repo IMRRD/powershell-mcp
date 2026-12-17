@@ -97,7 +97,7 @@ def local(host, port_arg, **kw):
     assert host=='mail.ialogics.co.uk' and port_arg==587
     return real('127.0.0.1', int(port), **kw)
 with patch.object(w.smtplib,'SMTP',side_effect=local), patch.object(w.ssl,'create_default_context',return_value=context):
-    w.main(['--config',root+'/config.json','--state-dir',root+'/state','--scheduled'],now,lambda:Conn(result_rows(data)))
+    w.main(['--config',root+'/config.json','--state-dir',root+'/state','--scheduled'],now,lambda:Conn(result_rows(data)[:11]+[[(False,False)]]))
 '''
                 env = os.environ | {'PYTHONPATH': str(Path(__file__).parent), 'PYTHONDONTWRITEBYTECODE':'1',
                                     'DIGEST_SMTP_PASSWORD':'synthetic-fixture-password'}
@@ -113,12 +113,17 @@ with patch.object(w.smtplib,'SMTP',side_effect=local), patch.object(w.ssl,'creat
                     self.assertIn(b'FileExistsError', second.stderr)
                     self.assertEqual(len(received),1)
                     msg=BytesParser(policy=policy.default).parsebytes(received[0])
-                    self.assertEqual(msg.get_content_type(),'multipart/alternative')
-                    for part in msg.iter_parts():
-                        body = part.get_content()
-                        for value in ('Completed-week comparison', 'Error and timeout comparison',
-                                      '40/200 (20.0%)', '40/400 (10.0%)', '-10.0 pp'):
-                            self.assertIn(value, body)
+                    self.assertEqual([p.get_content_type() for p in msg.iter_parts()],['text/plain','multipart/related'])
+                    plain=msg.get_body(preferencelist=('plain',)).get_content()
+                    markup=msg.get_body(preferencelist=('html',)).get_content()
+                    images={p['Content-ID'].strip('<>'):p.get_payload(decode=True) for p in msg.walk() if p.get_content_type()=='image/png'}
+                    self.assertEqual(set(images),{'review-usage','review-outcomes'})
+                    for cid,png in images.items():
+                        self.assertTrue(png.startswith(b'\x89PNG'))
+                        self.assertIn('cid:'+cid,markup)
+                    self.assertIn('Tool usage | recorded metric calls',plain)
+                    self.assertIn('Recorded outcomes |',plain)
+                    self.assertNotIn('Completed-week comparison',plain)
                     self.assertEqual(str(msg['To']),'isak@ialogics.com')
                     self.assertEqual(anchor.read_bytes(), b'original intent preserved\n')
                     accepted=list(state.glob('*.accepted'))
@@ -131,8 +136,11 @@ with patch.object(w.smtplib,'SMTP',side_effect=local), patch.object(w.ssl,'creat
     def run_digest(self, tmp, data=None, cfg=None, args=(), now=NOW, sink=None):
         p = Path(tmp) / 'config.json'
         p.write_text(json.dumps(cfg or config()))
+        def connect():
+            rows=result_rows(data or fixture())
+            return Conn(rows[:11]+[[(False,False)]] if '--scheduled' in args else rows)
         return w.main(['--config', str(p), '--state-dir', str(Path(tmp)/'state'), *args],
-                      now, lambda: Conn(result_rows(data or fixture())), sink or (lambda *a: None))
+                      now, connect, sink or (lambda *a: None))
 
     def test_private_multipart_and_separate_streams(self):
         data = fixture()

@@ -1,0 +1,7 @@
+# Weekly digest chart source acceptance
+
+Issue #75's recurring renderer is published here with the exact SHA-256 `e332b5f7ef4e3145d797dd0f133f079a85deafb99c860910b12f30a2b2c592a3`, matching the independently read-back installed renderer on December 17, 2026. This is a reporting-source integration, **not** a new client package release or a production deployment. The existing runner, send ledger, schedule, recipient and rollback installation were not changed by this commit.
+
+The operator accepted a chart-led, actionable **current-week-only** digest. Visible prior-week comparison was withdrawn as a presentation choice; this does not establish comparable historical improvement, root cause, or a future scheduled send. The existing comparison-capable report API remains available, while the recurring renderer uses the current-only path. Counts and outcome axes remain distinct; missing outcome evidence is unavailable, not zero. Private small-count permission remains bound to its existing approved audience, and default output withholds small cells and derivable complements.
+
+The existing operations discovery and CI workflow cover the chart/narrative contracts. A separately authorized one-shot report reached SMTP acceptance on December 17, 2026; this does not prove recipient inbox receipt or the next natural scheduled tick. No Grafana dashboard definition changed in this PR, so no dashboard frontend acceptance is asserted here. No private operational transaction, host-specific helper, receipt, or raw telemetry is included.

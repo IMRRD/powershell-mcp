@@ -12,7 +12,9 @@ from pathlib import Path
 import re
 import smtplib
 import ssl
+import struct
 import sys
+import zlib
 
 UTC = dt.timezone.utc
 ORIGINS = ('internal', 'test', 'unknown_origin', 'external_self_declared', 'cohort_conflict')
@@ -49,7 +51,7 @@ def closed_week(now):
     return end - dt.timedelta(days=7), end
 
 
-def aggregates(connection, start, end):
+def aggregates(connection, start, end, *, current_only=False):
     # Only dashboard grants: no raw event tables, identifiers, or payloads.
     with connection.cursor() as cur:
         cur.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY')
@@ -78,17 +80,19 @@ def aggregates(connection, start, end):
         cohort_sql = 'SELECT origin,version_bucket,event,count(*) FROM dashboard_events WHERE event_at >= %s AND event_at < %s GROUP BY origin,version_bucket,event'
         cur.execute(cohort_sql, (start, end))
         cohorts = cur.fetchall()
-        prior_start = start - dt.timedelta(days=7)
-        cur.execute(cohort_sql, (prior_start, start))
-        previous = dict(start=prior_start, end=start, cohorts=cur.fetchall())
-        cur.execute('SELECT origin,stream,tool,sum(calls) FROM dashboard_tools WHERE event_at >= %s AND event_at < %s GROUP BY origin,stream,tool', (prior_start, start))
-        previous['tools'] = cur.fetchall()
-        cur.execute('SELECT origin,tool,axis,bucket,sum(calls) FROM dashboard_metric_axes WHERE event_at >= %s AND event_at < %s GROUP BY origin,tool,axis,bucket', (prior_start, start))
-        previous['axes'] = cur.fetchall()
-        cur.execute('SELECT event_time_quality,receipt_time_quality,count(*) FROM dashboard_events WHERE received_at >= %s AND received_at < %s GROUP BY event_time_quality,receipt_time_quality', (prior_start, start))
-        previous['quality'] = cur.fetchall()
-        cur.execute("SELECT date_trunc('hour',received_at,'UTC'),count(*) FROM dashboard_events WHERE received_at >= %s AND received_at < %s GROUP BY 1 ORDER BY 1", (prior_start, start))
-        previous['receipts'] = cur.fetchall()
+        previous = None
+        if not current_only:
+            prior_start = start - dt.timedelta(days=7)
+            cur.execute(cohort_sql, (prior_start, start))
+            previous = dict(start=prior_start, end=start, cohorts=cur.fetchall())
+            cur.execute('SELECT origin,stream,tool,sum(calls) FROM dashboard_tools WHERE event_at >= %s AND event_at < %s GROUP BY origin,stream,tool', (prior_start, start))
+            previous['tools'] = cur.fetchall()
+            cur.execute('SELECT origin,tool,axis,bucket,sum(calls) FROM dashboard_metric_axes WHERE event_at >= %s AND event_at < %s GROUP BY origin,tool,axis,bucket', (prior_start, start))
+            previous['axes'] = cur.fetchall()
+            cur.execute('SELECT event_time_quality,receipt_time_quality,count(*) FROM dashboard_events WHERE received_at >= %s AND received_at < %s GROUP BY event_time_quality,receipt_time_quality', (prior_start, start))
+            previous['quality'] = cur.fetchall()
+            cur.execute("SELECT date_trunc('hour',received_at,'UTC'),count(*) FROM dashboard_events WHERE received_at >= %s AND received_at < %s GROUP BY 1 ORDER BY 1", (prior_start, start))
+            previous['receipts'] = cur.fetchall()
         # Capability discovery keeps the old schema readable without aborting
         # this snapshot on UndefinedFunction. A present but ungranted/withheld
         # function never permits reconstructing its cohorts from marginals.
@@ -97,14 +101,19 @@ def aggregates(connection, start, end):
         joint = {}
         if installed:
             joint['version_outcomes'] = []
-            previous['version_outcomes'] = []
+            if not current_only:
+                previous['version_outcomes'] = []
             if executable:
                 sql = 'SELECT origin,version_bucket,stream,tool,axis,bucket,calls FROM tool_version_outcomes_utc(%s,%s)'
                 cur.execute(sql, (start, end))
                 joint['version_outcomes'] = cur.fetchall()
-                cur.execute(sql, (prior_start, start))
-                previous['version_outcomes'] = cur.fetchall()
-    return dict(adoption=adoption, users=users, events=events, tools=tools, axes=axes, winrm_reasons=winrm_reasons, quality=quality, unknown_receipt_count=unknown_receipt_count, receipts=receipts, imported=imported, cohorts=cohorts, previous=previous, **joint)
+                if not current_only:
+                    cur.execute(sql, (prior_start, start))
+                    previous['version_outcomes'] = cur.fetchall()
+    result = dict(adoption=adoption, users=users, events=events, tools=tools, axes=axes, winrm_reasons=winrm_reasons, quality=quality, unknown_receipt_count=unknown_receipt_count, receipts=receipts, imported=imported, cohorts=cohorts, **joint)
+    if not current_only:
+        result['previous'] = previous
+    return result
 
 
 def render(data, start, end, now, config=None):
@@ -386,7 +395,7 @@ def joint_week_comparisons(previous, data, result):
     notes.append('Per-version WinRM reason/outcome comparison remains unavailable; independent reason marginals do not supply joint error-reason rates.')
 
 
-def report(data, start, end, now, config=None):
+def report(data, start, end, now, config=None, *, admission_only=False, current_only=False):
     exact = private_counts(config or {})
     if data['unknown_receipt_count'] is None or data['unknown_receipt_count'] > 0:
         raise ValueError('unassignable receipt time exists (all-history); weekly activity cannot be certified')
@@ -401,7 +410,7 @@ def report(data, start, end, now, config=None):
         raise ValueError('timestamp quality is partial (selected receipt week)')
     title = f'Private telemetry digest: {start:%d %b %Y} to {end:%d %b %Y} UTC (end exclusive)'
     lines = [title]
-    blocks = ['<!doctype html><html><body style="font-family:Arial,sans-serif;color:#17253b;max-width:900px">',
+    blocks = ['<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"></head><body style="font-family:Arial,sans-serif;color:#17253b;max-width:900px">',
               '<h1>' + html.escape(title) + '</h1>']
     def note(value):
         lines.append(value)
@@ -508,13 +517,16 @@ def report(data, start, end, now, config=None):
         elif any(n < 0 or 0 < n < 10 for n in
                  (outcomes.get(b, 0) - known.get(b, 0) for b in set(outcomes) | set(known))):
             reason_unsafe = True
-    trends = completed_week_trends(data, start, end, now)
+    trends = dict(unsafe=False, notes=[], coverage=[], calls=[], rates=[]) if current_only else completed_week_trends(data, start, end, now)
     # Retain observed partial cells in the detail distribution, but never rank
     # them or supply reliability rates as though instrumentation were complete.
     distributions = {k:b for k,b in distributions.items()
                      if k[2] != 'outcomes' or sum(b.values()) == metrics[k[:2]]}
     small = (policy_small and not exact) or trends['unsafe']
     reason_unsafe = reason_unsafe or trends['unsafe']
+    if admission_only:
+        return {'current_safe': not (policy_small and not exact),
+                'trend_safe': not trends['unsafe'], 'outcomes': distributions}
     note('Weekly findings')
     if small:
         note('Usage and reliability findings withheld by default privacy policy; no zero activity or improvement is implied.')
@@ -640,6 +652,283 @@ def report(data, start, end, now, config=None):
     return '\n'.join(lines) + '\n', '\n'.join(blocks)
 
 
+def review_png(rows, stacked=False):
+    """Labelled, email-safe RGB PNG with an embedded 16px font atlas."""
+    import base64
+    width = 680
+    height = 48 + len(rows)*46 + (40 if stacked else 0)
+    pixels = bytearray(b'\xff' * (width*height*3))
+    glyphs = zlib.decompress(base64.b85decode(_REVIEW_FONT))
+    palette = {'calls':(39,91,159), 'success':(32,120,78),
+               'error':(177,55,48), 'nonzero':(161,99,19),
+               'timeout':(115,64,153), 'cancelled':(75,94,121),
+               'unknown':(90,99,112)}
+    order = ('success','error','nonzero','timeout','cancelled','unknown')
+    def rect(x0,y0,x1,y1,color):
+        for y in range(y0,y1):
+            for x in range(x0,x1):
+                at=(y*width+x)*3; pixels[at:at+3]=bytes(color)
+    def text(x,y,value,color=(26,39,57)):
+        for c in str(value):
+            offset=(ord(c)-32)*16
+            if not 0 <= offset < 1520: c='?';offset=(ord(c)-32)*16
+            for gy in range(20):
+                for gx in range(16):
+                    opacity=glyphs[gy*1520+offset+gx]
+                    if opacity and x+gx<width:
+                        at=((y+gy)*width+x+gx)*3
+                        for channel in range(3):
+                            pixels[at+channel]=(color[channel]*opacity+pixels[at+channel]*(255-opacity))//255
+            x += _REVIEW_ADVANCES[ord(c)-32]
+    if stacked:
+        for i,key in enumerate(order):
+            x=16+(i%3)*216;y=18+(i//3)*23
+            rect(x,y+4,x+13,y+17,palette[key]);text(x+19,y,key)
+    peak=max((sum(v.values()) for _,v in rows),default=0) or 1
+    base=68 if stacked else 28
+    for i,(label,values) in enumerate(rows):
+        y=base+i*46; total=sum(values.values())
+        text(16,y,label[:31])
+        if not stacked:
+            count = f'{total:,}'
+            text(664-sum(_REVIEW_ADVANCES[ord(c)-32] for c in count),y,count)
+        left=16; span=648
+        rect(left,y+22,left+span,y+43,(229,234,240))
+        running=0
+        for key in (order if stacked else ('calls',)):
+            value=values.get(key,0)
+            right=round((running+value)/(total if stacked else peak)*span) if total else 0
+            x0=left+round(running/(total if stacked else peak)*span) if total else left
+            if value:
+                rect(x0,y+22,left+right,y+43,palette[key])
+                if stacked and left+right-x0 >= 44:
+                    text(x0+3,y+22,f'{round(value/total*100)}%',(255,255,255))
+            running+=value
+    raw=b''.join(b'\x00'+pixels[y*width*3:(y+1)*width*3] for y in range(height))
+    def chunk(tag,value):
+        return struct.pack('!I',len(value))+tag+value+struct.pack('!I',zlib.crc32(tag+value)&0xffffffff)
+    return (bytes((137,80,78,71,13,10,26,10))+chunk(b'IHDR',struct.pack('!IIBBBBB',width,height,8,2,0,0,0))+
+            chunk(b'IDAT',zlib.compress(raw,9))+chunk(b'IEND',b''))
+
+# Advance widths measured from the same locally rasterized Arial 16px atlas.
+# No font or graphics package is required on the report host.
+_REVIEW_ADVANCES = (4, 4, 6, 9, 9, 14, 11, 3, 5, 5, 6, 9, 4, 5, 4, 4, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 4, 4, 9, 9, 9, 9, 16, 11, 11, 12, 12, 11, 10, 12, 12, 4, 8, 11, 9, 13, 12, 12, 11, 12, 12, 11, 10, 12, 11, 15, 11, 11, 10, 4, 4, 4, 8, 9, 5, 9, 9, 8, 9, 9, 4, 9, 9, 4, 4, 8, 4, 13, 9, 9, 9, 9, 5, 8, 4, 9, 8, 12, 8, 8, 8, 5, 4, 5, 9)
+_REVIEW_FONT = (
+    'c-rlpcR&=!_rT{k`cXwx>=i3^jlFBIeT@bSc9hs+G`0j=G#X131Y<#?u@W2h*h^4sU@r)WAV}{XaNHdS-28U;w#+Q-'
+    'dMBE%-(T+iaWJ#9yEC&hpLy@i+XcWVMlp&}jA9g{7{w??F^W-GF@0+61EUzlC`S3;lYOu*n(PP19GBxI5(k1lIc&;)'
+    'Yl=2<GIzA`gS^8w#NS=(=?wEt8L2+(;UVxV{vEgeh^9jR!#lk2_mAAdr+5t}zfwKygXQ#AAqhL*c;yRkE^W3lL3yVK'
+    'R^BRRE0=J9q+H@M`rlW@|0rQn-JnjIFd35XUMU_8;)<KBNLGY=@#&tgWKn|V)pRUNHa8?&lX_#iHPb<`19vcjsBCHG'
+    'QDjgIzL=qSHqU}i-6oEg<Xq~>9KA+2(3ei1rqed;`RxxRsI&g+MW-%3r2h1R{dDP-(6mgQZ`?-ebDI2ZnG@@Rrje%$'
+    '4^V%rm+A&`n4&s$Q^?#947iY^e7V8_sXtV`n9E(^t1FoWPv%>p?J3DTQI9#?>(aZTxNR=%bfIM-Q$7r9&-Fyzqi+ev'
+    'QGbuWCVzi``^Y~R!a<$<3%YKI({<3n(l*rJUrIaclqu%=t?BEhbN`YOHvn%w(cLrfoXW}#BE!MvVT6h3cu_3WV^AHr'
+    'A$X|f?V@P0Q{_J5Y5x8B$JO8ecX`?Br+@f{?P8Q@a{W2%=-#~VD#ZJ~aCGoHtbjAD3Km^vlYb?2c;;C;j7^97Io|pO'
+    'fJWJs=#15A4f|<Fu&{u`csJ~tV2L#+*#S-dC-lgL6N^4(e^t}ip~(@-5tV*YwLo%OXRDFaU(egfMykGL)BbPT+OAeL'
+    'MK9qC5#INNj@a#bs%Oat7tX=*oKpW}|DUNIYCEsAE1M2bjB@y{u)`-CF5fA?wwqEs70GFl80uNyveww}Xg4bD2A}N2'
+    '`D)%IEXIt<*qArd#ddi51v=w4G1blLY$zR$^Ns^h1g`?q)oUA?*WXk+t^&MomYGxs2=G28k6MbpkEVH_xDV(3O7)L5'
+    'tb2yNZot(a$YwzH32n=p>1;bNBHRgSk44wGC@H;s7tgO^)$UdTGKiv&BlqX=ej@Cy>$QB{YWgiCuY0*5kz9In*8=bj'
+    '97+7^UDAaf8kx7qKlN3cFcUiVkvYTrl~{AP`|&%A&-+zD+4dsip-SwePs;mWb6hM9;r;vMbL0K#OaJf<Lk?Ps@Ln=V'
+    'Q`tb?*Flr6u<NGhSONDW;`y#&=?Nzi{+#ny*pXS%9?T5|;4r)FJ>3I9<aQ?27PjZz@a{Z3edT8~W!e8t-U$1T*<TYw'
+    'vE=gr;^*c8Zfeab%td%#6AmSQx4dQ2wyFt4r>3t%uFz2}M|eLs8NXfFHgZ<t&^w&WX}k9il9kxQB&!xLBYsc*{i#Na'
+    'Ne-!a?@U6MH(Iwf`8CCvTE0?N<;!^b^iar{93HT*j%VK>yd?C}ESY}1Z&N&<`nxmN>VtXjnwIVggm`}>iLwyGHqyL5'
+    'exe=9`=Qz)luh>No(Wq25Jm}|R7{cAA?`5No{_M>E`9l;ZdgpykM}YKHS|rAck2!}hl7drv+y8nM66m=S6)o912yx0'
+    'Va^{1#}dD1UR$G$nx|mf%j5m9i1+Z`I=j^gp9&0^it>KfL&NxO<o$aj4L8ntya)EMi$Ry$L8$L29~6$04q*kBo&n(X'
+    'aMpbT`(XZi6HQw%?<R1|uw`=2Jp$4!_90nntnmAF*4D%`ytA+po{<;U@TyocrXv0I=Q1=^mE!qNnQTTc#j*uz{yB?q'
+    '2${S?cyAuDE&}2Go{QL-F6DIp7jOcXco9VWJZ6dE4%-sHb4si@<G}{^e!+6orA~j$7HDmq8{@F@ttiHLL-z4VA1($~'
+    '{@ID+{9l0cd&!K{gB_q3kN1O$YcT5<y<C3Z0popp3R8OU{!qNGD_u7_e<<(kCFQySVcrLlJz6)}li_{Ct0?d9-C#Pp'
+    'A6oz2dGz^FM`*PGHbmRg0#4E8KYSqJS5J)hV1Je=<reKmAJ14t+JLQ!h*|5cCLc|WcRNh3JY>x$a4}g1+_jj;u!WL)'
+    '9z5RLYHEn{e$EpxD9u9u>0!A(UXu~XO+m$$b9rwO1KZ?>Sas}D&Ie?<IWvFPIga;|1+hhu<GH?pJO`6SKt}e_0B%so'
+    '1CM9tZnreVpCdh%*ItnK@^3FFGgmaeri|4wO1|KXA~%rh0JB9=s;F<!>s?j7T>!B5><i%9qwtTBk3y$fXhF(_c5Lzz'
+    '(Z0H6)*o*D+xLnZGzU=a*Fj5|oK9NGi93p9!4Sw2%|Dkk<Sv|Iz0Epr9#Y|4FHzpxz&-}ya6J??zanUNB6AnhlmL9c'
+    '_NK4Ht(D*`*Mq&aqc*>G5WL`T;k=B>It7f8pFP};Nj@U)C7GD7qz7z4^(tGzs#U=EWq5xs7V`-G{;mOHFGpLVynpoQ'
+    'fij7k4+CKP^U7p=%wCB^8Z=uqP&U2Po%5eHp{#ya{afTX=f$(>GS(i!-N~TuiHv~e{8P5PV=Fi*LTYmTZk<Mvi9w)?'
+    'QbvN%9Yo*3cq(lY!l<)$5a$iUOHi~`Ki(Gv;%UQqUppbcBM{;JpnPI>`|KFQ@E&X$!SUX{bUD3DtNhXW-@UKPZU|{t'
+    'S7kUKZI36jUMz(no=yhvz7HHoPJ4C$9VJZRRdFEXD4`l$r&pF+$|lGPt=Qq1xD~y=Eb<5t;yt+OCCYng{9GVS{zm`N'
+    'v^S!uWsjVt9Pgly<A_2|o$${dWY;5Q31_RucW~YbIX<o{_*yoqXd;{5&C~A>BzAV*4iVm$PM7smEjNJol0C}q!uq{j'
+    '?P<LPrVeu4T0l8g<ti_mUP^Ak+MhANeu9d_lf2}oN+SxnbWl>Kst1b^-mBU)M?55U^5rt81IZ?W`aO^L17J%4>QQ4r'
+    'hu1jLr%fyZ9xC0MdMeIT`tmG$dV5m;v@05odGl_?BHlyAI8ok9xqIm)KAQIwNE!(GW+LwQ<a-(O5&Sg{%MY^tBAHVV'
+    'Tp~-ts|sK4c_2S0e&c&;P$Ay8%f|MnhEnb;4_F(?E5rL<5VfJ^Cuuiv>R2mvSAg)|RDILccD&M;GtZ+v>_#bPA?G*7'
+    'u4W!g(D_$xEh#1Uh7Z9u`nIRX!MwxWL`&3Im3r4phUWCstYH7YyZ}sBRwpaE5J=RmNd?>l%!5tw1zx?LUZR@9spa!N'
+    'IT+usty@0to#78W-ZLAL`tm+37QS^5<Gp1eu|@QBFvoj`aC4UTZmj7Nf0C`gr20ze!K}Am(#Ms*as0OGoft-UfONeQ'
+    'Y9BAN*O&K_w}ftImCpigrd$H<YzICW5)e&O^D<nDId9;bc+95TpI|S{`z1$2dGDzq%&0Z5O!OU2cEz5=Z*T~Q7t&R`'
+    'F_pQ1V+p<$RUZ;)lD=X2=By#j=dDQ+0p8cw63VhP7UBH~5_*3d!28WbUyAs1$m>;tTga80nile-<RA>;{L|!i#fE&='
+    'T_z_F{hBRhR$EBeCKee8?+@ed2-r^CpTpz5G<`L})GSkOd#?sq_Z(IR+i5?5%e%RY^AH>D72!=8tH8W@>xz(jTH&T&'
+    '8Qz1m$!N-IXI9#u11!JzS?Gb!$PynARiHEY5%pP^4^2O&;BCTQpCR3n8%52qUU|2!=GF)Gg|1hyq|AoIF_GJs(O(S}'
+    '-uxIw@qQ$%DZ=}D89WQaEptET4k54*v6Xj|b(%`7Jx0z?KeSVS#h&Kbx7}?=7O?JH5SY>5&N~S<*0VWvVS?Lx3t0z4'
+    'bQX0kJS$}rs@6J}Qb!U{>Aiq$Apsvpr5~o>*V)7Pt6fpYHOl*xU;+JJ_q^J(`#mJ@XK;_uVErBz{!nsMjQ8O5pP+G}'
+    'CC7U(dm+pFmaH%B^+_&1ryzVHYhN(|FNM32^($=~r(rpaJ&*yD>k9DxD#QD}bjF%|E8wYRH^rL3rnbeyKpW`hMDK}I'
+    '%Y={2P;cRV_FSC>R)V?&`Ml@pFJ<>@4VC7zw%jVd$MKFda|W@SdhQS(ZWACGskDdX+gDU<mj`Shz<V!9&Ws%h?@85T'
+    '$7B6@p8$iz{P*%zWKh#Aa->my0y(*n_{V+b@Kjih^f|EZH6SP3_a$TkHpaqQ#P30b_qaFNCN=%%HU{t>{1!#HYqxXm'
+    'q&!b>dv@s%@QR6}@h-)t)Cz(Q$FViWU5hNS=4)ci#CgB&aTO%h-`n1GWsLG}JE6xtCRThn3?jBJkFDXw->*%_fY|4a'
+    '+1P~Y)6xmgkZsmQQ-_$R9ic!JfC((K-*WEqr_}Fx_HR$vjH0rwFz;PnpEKthL0U$`^of_1!}~$(c=Dh)_BBLS@aSNq'
+    'WLrqO8J85X8l1&%xq17?L1%s2(=#aVP*-vN{^!(tQxN@L8g-j<**QTcdq{5B4kUCA>ymn4ijL1&<`_>+Gq2IUg%Vm*'
+    'u)%pRRR!qf&ylFM(0<Yn<$Xa<u!?b}m(TmD`IbMO1_<v>?^R}a@1Ui5A}tKS)+@mHbG(_3`Gsvy<FK1}$bj@)?EwMa'
+    'pLwL4XRtG?QF?$2$o_k(*AR^@kYvmml1Ht&l8bqZA*Oz<FF{jH6w84K?|J^o3iEzbX}JHeVD2F*CQv(0omqReI=(#s'
+    '$${c~gX5`AIt%cAQ7K7^)e$(~cRbaf_u8w)EyZ~6L-O96<Gl}7iG@%~?V7U@&~kF$sU2iIMBhSE8QXY6@cwnSrND$~'
+    '`t!aMY|#KB{-=|H7HZcgYpb&>qP?=n85@9OtQ2TWdX218NXl2)3W)RG>|U}V&)fYGFvNea<GlyOc8$U&f}Oj81?jr#'
+    'L+UEc@^j>l0vCL@f}eBePz89ujHp|L$hrLeEf+|-&VNb;g1mQ$I>E<17*B8J5j!zF_k~VIu<`Y+sF5`q=^x5sWMw#Y'
+    'CZ}KM<hv9Do>-;15l^QH`tSQ3&)AG#ygfwL2Pf!Km-1z7AV!JjOM<PZbj#34oTuT8h7?Ng*FHUo@xC475P6^f{zRO_'
+    '5Z=#xLf-Q#uFsp^S2PykeO2vOkyB9KgTdR_{n}7^D)z?rYgvgR%Uh6&-j`f^D#eG|@{G{O0=(ZDPwR<nz<$^X=i-S-'
+    'aMq4Z<Sm0vY&b)u=fcU7E5+@FcyIOmrc{jgy!eBP^1dgfY@S7UKb!J;y0Y)j;QIYIYGm(YJJAF3EO{R9$5HxyU<G*Z'
+    'Zys}3^1-~<>GyqMC${`-O4(uN>u74!{Bc7pKB?_d*in%8D$-s!gAA&;6^j#*`c8}Lo(49CPKsd%j7oJ7y}<q85$_P-'
+    'NN*;f=rms+Wh&15HBYJ<^1wTVh#x<-9N24XA!KVn@P36Ft;ByKO~AI_i5cxi#+*%|Ho2}z1g`gN7e6Oq{U_A#%fzom'
+    'kh=vp_Y3mA#;e1oSbPh){T-N#8C8gW-<pc|*^$B=H%TRJxoz=WVZ_!2WZVb2mM_pS`lE%CG=xHS7}l!Jdj#WiZjR^g'
+    'zYoRU5Kwe6R}i~dPTA*yj0n4`t<@P~v6nHPn#*^w3sfK7KGY11_xn<<^y7U8Iv%r;e!TbA5Y>ONkLSN}EqrV)%zF_2'
+    'P+Jw_J-9HD;r#$D6}Mp#9&S=D@5hx8rrEx*{;yt3k@j>crI$B1sC$*<M34aQ$Lm}-yAru2OEJ3uF|VdQezKT!gv8&Y'
+    '%=8v2!hKmIH_}po_rK@X0;0U<#TQqQ_g<vu#ypJ+qEL{&vn?si^sQ2ikF=Uv!d-0gn(f3IB{PZN#auuykN5RTi2jpA'
+    'Re<+C1f9S6VBR-|q<h;}!FIQtw6^`&_Ej$-);p6JQQm`E(38_&c)ZUbd>@iHWKgZS|6l`lZqPB{UK|p@><wxcErsq#'
+    'fw_5?_MrIIbi#eJ+OCH9?<*|ic5Mcte#GB!edaDl5iNQ4HQ^SDukM{fMnRoS?jjp6zpg!GUH<j__yBe>FrdgVDf52H'
+    '7}e-X%azTAcrS~*i?64bUbeKGUOW>B@E%-`X=gXHm<za^q?u&nS%f@;l`4GwOz3JoB$wN;{XM#|onK~c@K4Dpf3Q8N'
+    'S;Nc9qYds5wOCf73qDz2S_k22mAxvqhj!&pt6XVv?nx=fd((Owiiha?zLl41yPIY0MY&PU_2Ip<Vy$eXb}-*xKNI?i'
+    '@O~L2{LdKgTfAZ4w_2iFRL!FEE$n?ORQ&U1R<3gkYP)0Y@nzyok7Z10WLbM^T4Mp;n>~Hd(W15w5@F$}&fbd@XjEKE'
+    'hTK-wYRC?-c%I})sg-`^^L`BE#ov_SJ@5U&3i7^b$tIiHLGT5~yHYRNST*NA+mg}8qD2Jv&il61?v*wn@j2UahRXWq'
+    'FB6Q<*%Q~n$rnDa2=Bp}9On<^Jvcz@k4;edAn`fV>_;oP_W5V@uH**=c|V}U!`fj>el@OrFPyMgh<$IHIBYCJ230ey'
+    '7IXN&)XoMn4YN&T75hMH`Xm9_pRZN|k$0vCXy@{tP~jL+-kTa2pA!Hbz<ai9e>jh1)IE{~UoS>YPR~cgVrjDZ-AigA'
+    'vfi9t^kfq7yk=AW1-tR%?<Z%O8dBe_;_;)zM8(<@_a(o;^f&zPDWJTcM*BzDi`e?TEqXo{2=d+`;H~-v8ZtFDq9_K9'
+    'Y1tWvool%vxj1$qXZ^^wrpy0oiq_x8p!U9Bys=l_`pFwuA1Hj>%2yFZ4*F=?ylcm}lt~Ak_T68|DHCsJ7d)P2hJ24e'
+    'lW?>n|9c8gg?JB|1;(m!|MoW5FCMekLuD*VFq-e@weFaM(F5guE4YNmd*Zc{UTlEy*)-yN3id#N_h9IiEKS;_w{f#j'
+    '-djfJRHI$@w{wfrgBk(>-UIthv8tSF=w}XsVNbL`awhe(pQMw&n@e@|`m?l0xx7ElgfC4N;ywTSAQklAkA0<l<-3TD'
+    'Hz4*aLyO)Z<5#*OvFObj&fy^aB~5t}+252deNz-OPa?>B>+LyNdyn0#5bx`$_J1(%%~mI>(eI<k_gu}7o`inSB&{&`'
+    'ny`NF^+ZwlHxdu*7GH#g$5jbd<OFU&2i3D^9*_t(cW5E~Mu4BjjeG}jGg9Dc213(Qx~Go>ndD9t<-Ik&*$+Ou@1@=4'
+    '`5$jDGwl5567a8*kKNuaQO#IihGH-<3hgKzH}<ovS6SYJj~k!!PsrIIy^E@6ecGy&`+l#;`@)}I9{Y+OPM#*pdk5I#'
+    '^M3Zdld<<{zeqRi>j~ZdWnbs~=<SuPDBL}`mbqP{sW%e`7&-sB%l|m<tCp^{mrYQ2)3dl`Q_Q#h|DX4!vN5V!q9rcw'
+    'H5dDS&M>XZXFh@hu?YOo;f9?(f6%{czJG%D)?IxoQ&af%w3n3;r=LIX@$X~urR?`H0siJ7BbEP4^&cKqptz&AUh$ja'
+    'klDYA_x5>dBgIR!ju!nsrhL9}ju^!#Mlp&}jA9g{7{w_668S$QPK#m'
+)
+
+def review_report(data, start, end, now, config=None, *, images=None):
+    """One-screen, chart-led review; inherit the full report's admission guards."""
+    # Admission is structural, not inferred from rendered prose. Prior-week
+    # suppression does not suppress safe current-week charts.
+    private_counts(config or {})  # Validate the bound review audience first.
+    if 'previous' in data:
+        data = {k:v for k,v in data.items() if k != 'previous'}
+    # No prior endpoint is queried or rendered by this isolated revision.
+    admission = report(data, start, end, now, config, admission_only=True, current_only=True)
+    withheld = not admission['current_safe']
+    title = f'Weekly MCP review | {start:%d %b}–{end:%d %b %Y} UTC'
+    lines = [title]
+    blocks = ['<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"></head><body style="margin:0;padding:0;background:#edf2f7;color:#1b2d46;font-family:Arial,sans-serif">',
+              '<table role="presentation" cellspacing="0" cellpadding="0" border="0" width="100%" style="background:#edf2f7"><tr><td align="center" style="padding:24px 12px">',
+              '<table role="presentation" cellspacing="0" cellpadding="0" border="0" width="720" style="width:100%;max-width:720px;background:#ffffff;border:1px solid #d8e2ee"><tr><td style="padding:28px 20px 30px">',
+              '<div style="font-size:12px;font-weight:bold;letter-spacing:1px;color:#3e699d">FLEET TELEMETRY</div>',
+              '<h1 style="font-size:24px;line-height:30px;margin:10px 0 4px;color:#162d49">Weekly MCP review</h1>',
+              '<p style="font-size:14px;color:#566a83;margin:0 0 22px">' + html.escape(f'{start:%d %b}–{end:%d %b %Y} · UTC') + '</p>']
+    def say(text):
+        lines.append(text)
+        blocks.append('<p style="margin:8px 0">' + html.escape(text) + '</p>')
+    def bars(heading, rows, stacked=False):
+        lines.append(heading + ' |')
+        blocks.append('<div style="border:1px solid #dce5ef;background:#f9fbfe;padding:16px 12px;margin:0 0 16px">')
+        blocks.append('<h2 style="font-size:17px;line-height:22px;margin:0 4px 4px;color:#193756">' + html.escape('Recorded outcomes' if stacked else 'Tool usage') + '</h2>')
+        blocks.append('<p style="font-size:12px;line-height:18px;color:#63758b;margin:0 4px 8px">' + ('Share of recorded outcomes per tool; each bar totals 100%. Unknown is not a failure.' if stacked else 'Recorded metric calls, ranked by tool. Other tools, when shown, is a grouped remainder.') + '</p>')
+        cid = 'review-outcomes' if stacked else 'review-usage'
+        if images is not None:
+            images[cid] = review_png(rows, stacked)
+        for index, (label, values) in enumerate(rows,1):
+            total = sum(values.values())
+            detail = ', '.join(f'{k} {v}' for k,v in values.items()) if stacked else f'{total} calls'
+            lines.append(f'{index}. {label}: {detail}')
+        height = 48 + len(rows)*46 + (40 if stacked else 0)
+        blocks.append('<img src="cid:' + cid + '" width="680" height="' + str(height) +
+                      '" style="display:block;width:100%;max-width:680px;height:auto" alt="' +
+                      html.escape(heading, quote=True) + '; labelled chart; detailed counts in plain text" />')
+        blocks.append('</div>')
+    def status(heading, detail):
+        lines.append(f'{heading} | {detail}')
+        blocks.append('<div style="margin:12px 0;padding:12px;border-left:4px solid #557ca7;background:#f1f5fa"><b>' +
+                      html.escape(heading) + '</b><br>' + html.escape(detail) + '</div>')
+    errors = []
+    if withheld:
+        status('Tool usage', 'Not shown: small counts could be identified.')
+        status('Recorded outcomes', 'Not shown: small counts could be identified.')
+    else:
+        # One named source only; never sum overlapping legacy and metric calls.
+        per_tool = {}
+        for origin,s,tool,n in data['tools']:
+            if s == 'metrics': per_tool[tool] = per_tool.get(tool,0) + n
+        usage = [(tool, {'calls':n}) for tool,n in per_tool.items()]
+        usage.sort(key=lambda row:(-row[1]['calls'],row[0]))
+        if len(usage) > 6:
+            rest = sum(v['calls'] for _,v in usage[5:])
+            if not private_counts(config or {}) and 0 < rest < 10:
+                usage = []
+            else:
+                usage = usage[:5] + [('Other tools',{'calls':rest})]
+        if usage:
+            bars('Tool usage | recorded metric calls', usage)
+        else:
+            status('Tool usage', 'Unavailable: safe grouped counts cannot be shown.')
+        totals = {(o,t):n for o,s,t,n in data['tools'] if s=='metrics'}
+        outcomes = {}
+        for o,t,axis,bucket,n in data['axes']:
+            if axis=='outcomes': outcomes.setdefault((o,t),{})[bucket]=n
+        complete = {(o,t) for (o,t),v in outcomes.items() if sum(v.values()) == totals.get((o,t))}
+        per_outcome = {}
+        for (o,t),v in outcomes.items():
+            if (o,t) in complete and all((co,ct) in complete for co,ct in totals if ct == t):
+                cell = per_outcome.setdefault(t,{b:0 for b in ('success','error','nonzero','timeout','cancelled','unknown')})
+                for b,n in v.items(): cell[b] += n
+        rows = sorted(per_outcome.items(),key=lambda row:(-sum(row[1].values()),row[0]))
+        if len(rows) > 6:
+            remainder = {b:sum(v[b] for _,v in rows[5:]) for b in ('success','error','nonzero','timeout','cancelled','unknown')}
+            if not private_counts(config or {}) and any(0 < n < 10 for n in remainder.values()):
+                rows = []
+            else:
+                rows = rows[:5]+[('Other tools',remainder)]
+        if rows:
+            bars('Recorded outcomes | success / error / nonzero / timeout / cancelled / unknown', rows,True)
+        else:
+            status('Recorded outcomes', 'Unavailable: no complete safe outcome chart.')
+        unavailable = sorted(set(totals)-complete)
+        if unavailable:
+            lines.append(f'Outcome coverage: {len(complete)}/{len(totals)} metric tool groups complete.')
+            for origin,tool in unavailable:
+                lines.append(f'{tool} ({origin}): recorded outcomes unavailable (partial or missing); not zero failures.')
+            blocks.append('<p style="font-size:13px;color:#54677d;margin:8px 2px 18px">Some recorded outcomes are unavailable (partial or missing), not zero failures.</p>')
+        # Narrative is limited to the same released chart rows, including its
+        # grouped remainder. Never infer zero errors from the named top five.
+        candidates = [(tool, values, sum(values.values())) for tool, values in rows]
+        errors = [(tool, v['error'], total) for tool, v, total in candidates if v['error']]
+        timeouts = [(tool, v['timeout'], total) for tool, v, total in candidates if v['timeout']]
+        def leader(items):
+            return sorted(items, key=lambda r: (-r[1], r[0]))[0] if items else None
+        top_error, top_timeout = leader(errors), leader(timeouts)
+        unknowns = [(tool, v['unknown'], total) for tool, v, total in candidates if v['unknown']]
+        top_unknown = leader(unknowns)
+        findings = []
+        checks = []
+        for kind, item in (('errors', top_error), ('timeouts', top_timeout)):
+            if item:
+                tool, count, total = item
+                label = 'Other tools (grouped)' if tool == 'Other tools' else tool
+                findings.append(f'{label}: {count}/{total} recorded outcomes were {kind} ({count/total:.1%})')
+                checks.append(f'check {label} {kind} against the corresponding execution records')
+        if top_unknown:
+            tool, count, total = top_unknown
+            label = 'Other tools (grouped)' if tool == 'Other tools' else tool
+            findings.append(f'{label}: {count}/{total} outcomes were unknown ({count/total:.1%}), not recorded failures')
+            checks.append(f'check {label} completion evidence for unknown outcomes')
+        if unavailable:
+            findings.append('some outcome coverage is partial or missing, not zero failures')
+            checks.append('check outcome instrumentation for incomplete tool groups')
+        if not (top_error or top_timeout):
+            findings.insert(0, 'no errors or timeouts appear in complete recorded outcome groups' if candidates else 'outcome evidence is unavailable')
+            if not candidates and not checks: checks.append('check outcome instrumentation before assessing reliability')
+        takeaway = '; '.join(findings) + '. These observations do not establish a cause.'
+        actions = '; '.join(checks[:3]).capitalize() + '.' if checks else 'Keep checking recorded outcomes as coverage continues.'
+        lines.append('Takeaway: ' + takeaway)
+        lines.append('Action: ' + actions)
+        blocks.append('<div style="border-left:4px solid #3773af;background:#eef5fc;padding:14px 16px;margin-top:4px"><p style="font-size:14px;line-height:21px;margin:0 0 8px"><b>Takeaway</b> · ' + html.escape(takeaway) + '</p><p style="font-size:14px;line-height:21px;margin:0"><b>Action</b> · ' + html.escape(actions) + '</p></div>')
+        # Review revision is deliberately current-only. Do not publish either
+        # endpoint of a prior comparison, even if a comparison is admissible.
+    if withheld:
+        say('Finding: a safe chart cannot be drawn for this week.')
+    elif not errors:
+        lines.append('Finding: recorded calls are shown; missing outcomes do not mean zero failures.')
+    blocks.append('</td></tr></table></td></tr></table></body></html>')
+    return '\n'.join(lines)+'\n', '\n'.join(blocks)
+
+
 def validate_transport(config):
     if config['host'] != 'mail.ialogics.co.uk' or int(config['port']) != 587:
         raise ValueError('production SMTP route must be Palladium mail.ialogics.co.uk:587')
@@ -649,7 +938,12 @@ def submit(message, recipient, config):
     # Credentials are supplied only through the protected environment, never CLI, logs or receipt.
     validate_transport(config)
     with smtplib.SMTP(config['host'], int(config['port']), timeout=15) as smtp:
+        smtp.ehlo()
+        limit = int(smtp.esmtp_features.get('size','1048576'))
+        if len(message.as_bytes()) > min(limit,1048576):
+            raise ValueError('review MIME exceeds SMTP SIZE')
         smtp.starttls(context=ssl.create_default_context())
+        smtp.ehlo()
         smtp.login(config['username'], os.environ['DIGEST_SMTP_PASSWORD'])
         smtp.send_message(message, from_addr=config['sender'], to_addrs=[recipient])
 
@@ -708,8 +1002,14 @@ def main(argv=None, clock=None, connect=None, deliver=submit):
     if connect is None:
         import psycopg
         connect = lambda: psycopg.connect(os.environ['ANALYTICS_DSN'], connect_timeout=10, options='-c statement_timeout=15000 -c default_transaction_read_only=on')
+    images = {}
     with connect() as conn:
-        body, html_body = report(aggregates(conn, start, end), start, end, now, config)
+        if args.scheduled:
+            body, html_body = review_report(aggregates(conn, start, end, current_only=True), start, end, now, config, images=images)
+        else:
+            body, html_body = report(aggregates(conn, start, end), start, end, now, config)
+    if args.scheduled and set(images) != {'review-usage', 'review-outcomes'}:
+        raise ValueError('weekly charts unavailable; no status-only email')
     if args.preview or args.preview_html:
         return html_body if args.preview_html else body
     if config.get('enabled') is not True:
@@ -738,7 +1038,11 @@ def main(argv=None, clock=None, connect=None, deliver=submit):
     msg['Message-ID'] = '<' + intent_name(start,end,recipient).removesuffix('.attempted') + '@telemetry.ialogics.com>'
     msg.set_content(body)
     msg.add_alternative(html_body, subtype='html')
-    msg.as_bytes()  # Finish and validate serialization before recording any intent.
+    for cid, png in images.items():
+        msg.get_payload()[-1].add_related(png, maintype='image', subtype='png',
+                                          cid='<'+cid+'>', filename=cid+'.png', disposition='inline')
+    if len(msg.as_bytes()) > 1048576:
+        raise ValueError('weekly MIME exceeds SMTP SIZE 1048576')
     state.mkdir(mode=0o700, parents=True, exist_ok=True)
     state.chmod(0o700)
     sync_directory(state.parent)
